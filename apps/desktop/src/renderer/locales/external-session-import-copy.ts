@@ -84,7 +84,7 @@ type ExternalSessionImportCopy = {
 const COPY = {
   zh: {
     sourceLabel: '来源',
-    sourceNames: { codex: 'Codex', 'claude-code': 'Claude Code' },
+    sourceNames: { codex: 'Codex', 'claude-code': 'Claude Code', opencode: 'Opencode' },
     includeArchived: '包含已归档的对话',
     searchLabel: '搜索',
     searchHelp: '匹配对话标题与项目路径。留空显示全部。',
@@ -100,7 +100,7 @@ const COPY = {
     // only ever learns which sources *were* detected — nothing but a copy
     // string can tell someone with none what to go install. The second half is
     // the promise that earns the permission to read another app's files.
-    unavailableDescription: '在本机使用过 Codex 后，它的对话会出现在这里。Maka 只读取这些文件，不会修改。',
+    unavailableDescription: '在本机使用过支持的 Agent 后，它的对话会出现在这里。Maka 只读取这些文件，不会修改。',
     loadFailedTitle: '无法读取外部对话',
     loadFailedFallback: '外部对话目录暂时无法读取，请重试。',
     retry: '重试',
@@ -131,7 +131,7 @@ const COPY = {
   },
   en: {
     sourceLabel: 'Source',
-    sourceNames: { codex: 'Codex', 'claude-code': 'Claude Code' },
+    sourceNames: { codex: 'Codex', 'claude-code': 'Claude Code', opencode: 'Opencode' },
     includeArchived: 'Include archived conversations',
     searchLabel: 'Search',
     searchHelp: 'Matches the conversation title and the project path. Empty shows everything.',
@@ -143,7 +143,7 @@ const COPY = {
     emptyDescription: 'No matching root conversations were found in this source.',
     unavailableTitle: 'No supported Agent detected',
     unavailableDescription:
-      'Once Codex has been used on this machine, its conversations appear here. Maka only reads those files and never modifies them.',
+      'Once a supported Agent has been used on this machine, its conversations appear here. Maka only reads those files and never modifies them.',
     loadFailedTitle: 'Could not read external conversations',
     loadFailedFallback: 'The external session directory is temporarily unavailable. Try again.',
     retry: 'Retry',
