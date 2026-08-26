@@ -319,6 +319,21 @@ export function rawFinishReasonString(reason: unknown): string | undefined {
  */
 export type ModelFinishReason = string;
 
+/**
+ * Maka-owned semantic classification of a provider finish reason.
+ * This type represents the unified meaning of a finish reason within Maka.
+ */
+export type MakaFinishReasonKind =
+  | 'stop'
+  | 'length'
+  | 'tool-calls'
+  | 'content-filter'
+  | 'error'
+  | 'network-error'
+  | 'sensitive'
+  | 'unknown'
+  | 'other';
+
 // ---------------------------------------------------------------------------
 // Failure contract
 // ---------------------------------------------------------------------------
@@ -406,14 +421,14 @@ export type ModelStreamEvent =
       output: unknown;
       isError?: boolean;
     }
-  | { kind: 'step-finish'; usage?: NormalizedUsage; finishReason?: ModelFinishReason }
-  | { kind: 'finish'; finishReason?: ModelFinishReason }
+  | { kind: 'step-finish'; usage?: NormalizedUsage; finishReason?: MakaFinishReasonKind }
+  | { kind: 'finish'; finishReason?: MakaFinishReasonKind }
   | { kind: 'error'; failure: ModelFailure };
 
 export type ModelStepOutcome =
   | {
       kind: 'completed';
-      finishReason: ModelFinishReason;
+      finishReason: MakaFinishReasonKind;
       usage?: NormalizedUsage;
       request: ModelRequestMetadata;
       continuation: 'none' | 'pending';

@@ -20,6 +20,7 @@
 import { RetryError } from 'ai';
 import { truncateUtf8 } from '@maka/core/diagnostic-log';
 import { isAuthenticationErrorText, redactSecrets } from '@maka/core/redaction';
+import type { ModelFinishReason, MakaFinishReasonKind } from './model-protocol.js';
 
 /**
  * Structured provider error identifiers that mean the INPUT exceeded the
@@ -279,7 +280,7 @@ export function providerFailureSummary(error: unknown): ProviderFailureSummary |
   ];
   if (!message && metadata.length === 0) return undefined;
   const suffix = metadata.length > 0 ? ` (${metadata.join(', ')})` : '';
-  const messageBudget = Math.max(
+  const messageBudget = Math.Max(
     1,
     PROVIDER_FAILURE_SUMMARY_MAX_BYTES - Buffer.byteLength(suffix, 'utf8'),
   );
@@ -650,5 +651,42 @@ export function errorPresentationFromClass(errorClass: string): {
       return { reason: 'network', message: 'Network error' };
     default:
       return {};
+  }
+}
+
+/**
+ * Classifies a raw provider finish reason string into a Maka-owned semantic kind.
+ * This is the single source of truth for interpreting provider finish reasons.
+ */
+export function classifyProviderFinishReason(
+  rawReason: ModelFinishReason | undefined,
+): MakaFinishReasonKind {
+  if (rawReason === undefined) {
+    return 'unknown';
+  }
+
+  // Standard AI SDK unified reasons that Maka also uses directly
+  switch (rawReason) {
+    case 'stop':
+    case 'length':
+    case 'tool-calls':
+    case 'content-filter':
+      return rawReason;
+  }
+
+  // Provider-specific error/failure reasons (case-insensitive check for robustness)
+  switch (rawReason.toLowerCase()) {
+    case 'error': // OpenRouter, etc.
+      return 'error';
+    case 'network_error': // Zhipu, etc.
+      return 'network-error';
+    case 'sensitive': // Zhipu
+      return 'content-filter';
+    // Add other known provider-specific failure reasons here as they are discovered
+    default:
+      // If it's not a known standard reason or a specific error/failure,
+      // then it's an ordinary stop. This handles cases where providers might
+      // use other strings for a normal stop that aren't 'stop' or 'length'.
+      return 'stop';
   }
 }

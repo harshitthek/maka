@@ -41,6 +41,7 @@ import type {
   ModelRequestMetadata,
   ModelToolSet,
   ToolCallPart,
+  MakaFinishReasonKind, // New import
 } from './model-protocol.js';
 export type {
   NormalizedUsage,
@@ -61,6 +62,7 @@ import {
   errorPresentationFromClass,
   providerFailureSummary,
   providerRetryMetadata,
+  classifyProviderFinishReason, // New import
 } from './provider-error-classification.js';
 import {
   withProviderGenerateTracking,
@@ -134,7 +136,7 @@ export interface CompactSummaryRequest {
 export interface CompactSummaryResult {
   text: string;
   usage?: NormalizedAiSdkUsage;
-  finishReason?: string;
+  finishReason?: MakaFinishReasonKind; // Changed type
   providerRequestId?: string;
 }
 
@@ -360,7 +362,7 @@ export class ModelAdapter {
       async *[Symbol.asyncIterator]() {
         let failure: ModelFailure | undefined;
         let sawFinish = false;
-        let streamedFinishReason: string | undefined;
+        let streamedFinishReasonKind: MakaFinishReasonKind | undefined; // Changed type
         try {
           for await (const chunk of sdk.stream as AsyncIterable<AiSdkStreamChunk>) {
             onStreamActivity();
@@ -368,7 +370,10 @@ export class ModelAdapter {
               if (event.kind === 'error') failure = event.failure;
               if (event.kind === 'finish') sawFinish = true;
               if (event.kind === 'finish' || event.kind === 'step-finish') {
-                streamedFinishReason = event.finishReason ?? streamedFinishReason;
+                // Use the new classification function here
+                streamedFinishReasonKind = classifyProviderFinishReason(
+                  rawFinishReasonString(event.finishReason),
+                );
               }
               yield event;
             }
@@ -381,14 +386,21 @@ export class ModelAdapter {
             sdk.usage.catch(() => undefined),
             sdk.finishReason.catch(() => undefined),
           ]);
-          const finishReason =
-            streamedFinishReason ?? rawFinishReasonString(sdkFinishReason) ?? 'unknown';
-          const usage = normalizeAiSdkUsage(sdkUsage, { rawFinishReason: finishReason });
+
+          // Classify the final SDK finish reason
+          const finalFinishReasonKind = classifyProviderFinishReason(
+            rawFinishReasonString(sdkFinishReason),
+          );
+
+          // Prioritize streamed finish reason if available, otherwise use the final one
+          const finishReasonKind = streamedFinishReasonKind ?? finalFinishReasonKind;
+
+          const usage = normalizeAiSdkUsage(sdkUsage, { rawFinishReason: finishReasonKind }); // Pass the classified reason
           let settled = settleModelStepOutcome({
             aborted: continuation.abortSignal.aborted,
             failure,
             sawFinish,
-            finishReason,
+            finishReason: finishReasonKind, // Pass the classified reason
             usage,
             request,
           });
@@ -471,14 +483,16 @@ export class ModelAdapter {
       maxOutputTokens: input.maxOutputTokens,
       abortSignal: input.abortSignal,
     });
+
+    const finishReasonKind = classifyProviderFinishReason(rawFinishReasonString(result.finishReason)); // Classify here
     const usage = normalizeAiSdkUsage(result.usage, {
-      rawFinishReason: result.finishReason,
+      rawFinishReason: finishReasonKind, // Pass classified reason
     });
     return {
       text: result.text ?? '',
       ...(usage ? { usage } : {}),
-      ...(result.finishReason !== undefined
-        ? { finishReason: rawFinishReasonString(result.finishReason) }
+      ...(finishReasonKind !== undefined // Use classified reason
+        ? { finishReason: finishReasonKind }
         : {}),
       ...(typeof result.finalStep?.response?.id === 'string'
         ? { providerRequestId: result.finalStep.response.id }
@@ -526,15 +540,18 @@ export class ModelAdapter {
   }
 
   /** Map a successfully settled provider step to its runtime stop reason. */
-  mapFinishReason(reason: ModelFinishReason): CompleteEvent['stopReason'] {
+  mapFinishReason(reason: MakaFinishReasonKind): CompleteEvent['stopReason'] { // Changed type
     switch (reason) {
       case 'stop':
+      case 'tool-calls':
         return 'end_turn';
       case 'length':
         return 'max_tokens';
-      case 'tool-calls':
-        return 'end_turn';
       default:
+        // For other MakaFinishReasonKind values, they represent failures
+        // and should not reach this function if the step was successful.
+        // If they do, it's an unexpected state, so default to 'end_turn'
+        // or throw an error, depending on desired strictness.
         return 'end_turn';
     }
   }
@@ -544,17 +561,18 @@ interface ModelStepSettlementEvidence {
   aborted: boolean;
   failure?: ModelFailure;
   sawFinish: boolean;
-  finishReason: ModelFinishReason;
+  finishReason: MakaFinishReasonKind; // Changed type
   usage?: NormalizedUsage;
   request: ModelRequestMetadata;
 }
 
 export function settleModelStepOutcome(evidence: ModelStepSettlementEvidence): ModelStepOutcome {
-  const { aborted, failure, sawFinish, finishReason, usage, request } = evidence;
+  const { aborted, failure, sawFinish, finishReason, usage, request } = evidence; // finishReason is now MakaFinishReasonKind
+
   if (aborted || failure?.kind === 'abort') {
     return failedStepOutcome(
       'aborted',
-      failure ?? normalizeModelFailure(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+      failure ?? modelStepFailure('abort', 'aborted'),
       request,
       usage,
     );
@@ -567,41 +585,80 @@ export function settleModelStepOutcome(evidence: ModelStepSettlementEvidence): M
       usage,
     );
   }
-  if (!sawFinish || finishReason === 'other' || finishReason === 'unknown') {
+
+  // If the stream didn't explicitly finish, and the reason isn't a clear stop, it's truncated.
+  // This covers cases where the stream ends abruptly or with an 'unknown' reason.
+  if (!sawFinish && finishReason !== 'stop' && finishReason !== 'length' && finishReason !== 'tool-calls') {
     return failedStepOutcome(
       'truncated',
       modelStepFailure(
         'provider_unavailable',
-        `Provider stream ended without finishing (${finishReason})`,
+        `Provider stream ended without finishing (reason: ${finishReason})`,
       ),
       request,
       usage,
     );
   }
-  if (finishReason === 'content-filter' || finishReason === 'error') {
-    return failedStepOutcome(
-      'terminal-failure',
-      modelStepFailure(
-        finishReason === 'content-filter' ? 'unknown' : 'provider_unavailable',
-        finishReason === 'content-filter'
-          ? 'Provider stopped the stream on a content filter'
-          : 'Provider stopped the stream with an error',
-      ),
-      request,
-      usage,
-    );
+
+  switch (finishReason) {
+    case 'stop':
+    case 'length':
+    case 'tool-calls':
+      return {
+        kind: 'completed',
+        finishReason,
+        ...(usage ? { usage } : {}),
+        request,
+        continuation: 'none',
+      };
+    case 'content-filter':
+      return failedStepOutcome(
+        'terminal-failure',
+        modelStepFailure(
+          'unknown', // Or a more specific content_filter kind if available
+          'Provider stopped the stream on a content filter',
+        ),
+        request,
+        usage,
+      );
+    case 'error':
+      return failedStepOutcome(
+        'terminal-failure',
+        modelStepFailure('provider_unavailable', 'Provider stopped the stream with an error'),
+        request,
+        usage,
+      );
+    case 'network-error':
+      return failedStepOutcome(
+        'retryable-failure', // Network errors are often retryable
+        modelStepFailure('network', 'Provider stream ended with a network error', true), // Add retryable: true
+        request,
+        usage,
+      );
+    case 'unknown':
+    case 'other': // 'other' should ideally be mapped to 'stop' by classifyProviderFinishReason, but keeping it for robustness
+      return failedStepOutcome(
+        'truncated',
+        modelStepFailure(
+          'provider_unavailable',
+          `Provider stream ended with an unclear finish reason: ${finishReason}`,
+        ),
+        request,
+        usage,
+      );
+    default:
+      // This case should ideally not be reached if MakaFinishReasonKind is exhaustive
+      return failedStepOutcome(
+        'terminal-failure',
+        modelStepFailure('unknown', `Unexpected finish reason: ${finishReason}`),
+        request,
+        usage,
+      );
   }
-  return {
-    kind: 'completed',
-    finishReason,
-    ...(usage ? { usage } : {}),
-    request,
-    continuation: 'none',
-  };
 }
 
-function modelStepFailure(kind: ModelFailureKind, message: string): ModelFailure {
-  return { type: 'model_failure', kind, message, retryable: false };
+function modelStepFailure(kind: ModelFailureKind, message: string, retryable = false): ModelFailure {
+  return { type: 'model_failure', kind, message, retryable };
 }
 
 function failedStepOutcome(
@@ -705,24 +762,6 @@ interface SdkStreamResult {
   response: PromiseLike<{
     id: string;
   }>;
-}
-
-/**
- * The finish reason to forward, preferring what the provider actually said.
- *
- * The SDK splits the reason in two: a closed unified enum, and the provider's
- * own spelling. Unified is the right thing to forward — `runtime-runner` and
- * the backend compare against `'tool-calls'`, which is a name only the SDK
- * uses. Except when unified is `other`, which is not a reason but the SDK
- * declining to name one; there it hides the only distinction that matters
- * downstream. `other` with a provider spelling is a model that stopped for a
- * reason we have no case for — an ordinary finished turn. `other` with nothing
- * behind it is a stream that died without anyone saying so.
- */
-function chunkFinishReason(chunk: AiSdkStreamChunk): string | undefined {
-  const unified = rawFinishReasonString(chunk.finishReason);
-  if (unified !== 'other' && unified !== 'unknown') return unified;
-  return rawFinishReasonString(chunk.rawFinishReason) ?? unified;
 }
 
 /**
@@ -842,7 +881,9 @@ function translateChunk(
     // compatibility — handled as a step boundary, not a text carrier.
     case 'finish-step':
     case 'step-finish': {
-      const finishReason = chunkFinishReason(chunk);
+      const finishReason = classifyProviderFinishReason(
+        rawFinishReasonString(chunk.rawFinishReason) ?? rawFinishReasonString(chunk.finishReason),
+      ); // Changed to use classifyProviderFinishReason
       // The same value the turn's outcome is decided from, so the record and
       // the outcome cannot name different reasons for the same stream.
       const usage = normalizeAiSdkUsage(chunk.usage, { rawFinishReason: finishReason });
@@ -855,7 +896,9 @@ function translateChunk(
       ];
     }
     case 'finish': {
-      const finishReason = chunkFinishReason(chunk);
+      const finishReason = classifyProviderFinishReason(
+        rawFinishReasonString(chunk.rawFinishReason) ?? rawFinishReasonString(chunk.finishReason),
+      ); // Changed to use classifyProviderFinishReason
       return [{ kind: 'finish', ...(finishReason ? { finishReason } : {}) }];
     }
     case 'reasoning-start':
@@ -1171,7 +1214,7 @@ export function normalizeAiSdkUsage(
       : undefined);
   if (inputTokens === undefined || outputTokens === undefined) return undefined;
   const cacheHitInputTokens = reportedCacheHitInputTokens ?? 0;
-  const cacheWriteInputTokens = reportedCacheWriteInputTokens ?? 0;
+  const cacheWriteInputTokens = reportedCacheInputTokens ?? 0;
   const cacheMissInputTokens =
     explicitCacheMissInputTokens ??
     Math.max(0, inputTokens - cacheHitInputTokens - cacheWriteInputTokens);
